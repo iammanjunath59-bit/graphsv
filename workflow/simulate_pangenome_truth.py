@@ -47,8 +47,11 @@ Notes / known simplifications (v1 -- document these in the paper)
   recombination inside the SV span the true carrier set could differ. Real
   recombination is suppressed inside inversions, so this is defensible, but
   it is an approximation.
-* SVs are forced non-overlapping. Overlapping/nested SVs make coordinate
-  bookkeeping much harder and are deferred to v2.
+* SVs are forced non-overlapping by default. --nested-frac adds a second,
+  distinct SV inside a share of the large deletions and duplications (v2, see
+  add_companions). Each such companion is carried by a clade disjoint from its
+  primary's carriers, so no haplotype carries both and the edits never
+  collide. With --nested-frac 0 (the default) the output is identical to v1.
 * Haploid samples. Real pangenomes are haplotype-resolved diploids; for
   graph construction each haplotype is a separate sequence anyway.
 """
@@ -205,6 +208,117 @@ def sample_branch_carriers(ts, position, target_k, rng):
 
 
 
+def sample_clade_excluding(ts, position, target_k, exclude, rng):
+    """As sample_branch_carriers, but only clades containing none of the
+    haplotypes in `exclude`. Used for companion SVs, whose carriers must not
+    carry the primary SV they sit inside."""
+    n = ts.num_samples
+    target_k = max(1, min(n - 1, int(target_k)))
+    tree = ts.at(position)
+    by_count = {}
+    for u in tree.nodes():
+        if u == tree.root:
+            continue
+        bl = tree.branch_length(u)
+        if bl <= 0:
+            continue
+        members = set(tree.samples(u))
+        k = len(members)
+        if k == 0 or k == n or (members & exclude):
+            continue
+        by_count.setdefault(k, []).append((u, bl))
+    if not by_count:
+        return tuple()
+    best_k = min(by_count, key=lambda k: (abs(k - target_k), k))
+    cand = by_count[best_k]
+    chosen = rng.choices([c[0] for c in cand],
+                         weights=[c[1] for c in cand], k=1)[0]
+    return tuple(sorted(tree.samples(chosen)))
+
+
+def add_companions(ts, sv_truth, sv_edits, backbone, args):
+    """
+    v2: place a second, distinct SV inside a share of the large primaries.
+
+    These are the cases where clustering alleles (vg deconstruct -L, or any
+    merging of similar alleles) can go wrong, and v1 cannot show them because
+    every SV sits in its own bubble:
+
+      nested_del    a shorter deletion inside a deletion (length fraction
+                    0.5, 0.8 or 0.95 of the primary; sharing the left
+                    breakpoint or centred). Two distinct events whose
+                    traversals overlap heavily: can they be fused?
+      shorter_dup   a shorter tandem duplication ending at the same base as a
+                    duplication, so both insert at the same point (copy is a
+                    suffix of the primary's copy, fraction 0.5, 0.8 or 0.95).
+                    Two insertion alleles of different length at one site.
+      small_inside  a 100 or 300 bp deletion inside the span of a large
+                    deletion, carried by haplotypes without the large one.
+                    A small variant inside a large site: is it merged into
+                    the reference allele?
+
+    Companion carriers are a clade disjoint from the primary's carriers.
+    A separate random stream is used, so the primaries, their carriers and
+    the SNPs are exactly those of v1 for the same seed.
+    """
+    import numpy as np
+    rng2 = random.Random(args.seed + 1000)
+    rs2 = np.random.default_rng(args.seed + 1001)
+    groups, n_c = [], 0
+    for prim in list(sv_truth):
+        if prim["type"] not in ("DEL", "DUP") or prim["len"] < args.nested_min_len:
+            continue
+        if rng2.random() >= args.nested_frac:
+            continue
+        L0, ps, pe = prim["len"], prim["start"], prim["end"]
+        frac = float("nan")
+        if prim["type"] == "DUP":
+            rel = "shorter_dup"
+        else:
+            rel = rng2.choice(["nested_del", "small_inside"])
+        if rel == "small_inside":
+            clen = rng2.choice([100, 300])
+            if L0 < clen + 400:
+                continue
+            cs = ps + 200 + int(rs2.integers(0, L0 - clen - 400 + 1))
+            ctype = "DEL"
+        else:
+            frac = rng2.choice([0.5, 0.8, 0.95])
+            clen = max(50, int(round(L0 * frac)))
+            if rel == "nested_del":
+                cs = ps if rng2.random() < 0.5 else ps + (L0 - clen) // 2
+                ctype = "DEL"
+            else:
+                cs = pe - clen
+                ctype = "DUP"
+        ce = cs + clen
+        if "N" in backbone[cs:ce]:
+            continue
+        excl = {int(x) for x in prim["carriers"].split(",") if x != ""}
+        carriers = sample_clade_excluding(ts, cs, int(rs2.integers(2, 11)),
+                                          excl, rng2)
+        if not carriers:
+            continue
+        cid = f"SV{5000 + n_c:04d}"
+        n_c += 1
+        sv = {"start": cs, "end": ce, "type": ctype, "len": clen}
+        for i in carriers:
+            sv_edits[i].append(sv)
+        sv_truth.append({
+            "sv_id": cid, "type": ctype, "start": cs, "end": ce, "len": clen,
+            "ac": len(carriers), "af": len(carriers) / args.n_hap,
+            "gnomad_af": float("nan"), "size_bin": "", "synthetic": True,
+            "carriers": ",".join(map(str, carriers)),
+        })
+        groups.append({
+            "primary_id": prim["sv_id"], "companion_id": cid, "relation": rel,
+            "frac": frac, "primary_type": prim["type"], "primary_len": L0,
+            "primary_ac": prim["ac"], "companion_type": ctype,
+            "companion_len": clen, "companion_ac": len(carriers),
+        })
+    return groups
+
+
 def select_stratified(pool, args, rng, rs, window_len, backbone):
     """
     Sample SVs across log-spaced size bins, frequency drawn INDEPENDENTLY
@@ -325,6 +439,11 @@ def main():
     ap.add_argument("--min-af", type=float, default=0.0,
                     help="drop SVs below this real population AF; they would\n"
                          "essentially never appear in a panel this size")
+    ap.add_argument("--nested-frac", type=float, default=0.0,
+                    help="v2: share of eligible deletions and duplications that "
+                         "get a companion SV inside them (0 = v1 behaviour)")
+    ap.add_argument("--nested-min-len", type=int, default=1000,
+                    help="v2: only primaries at least this long get a companion")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out-prefix", required=True)
     ap.add_argument("--no-ancestor", action="store_true",
@@ -430,6 +549,11 @@ def main():
         })
     print(f"[svs] {len(sv_truth)} polymorphic in panel", file=sys.stderr)
 
+    groups = []
+    if args.nested_frac > 0:
+        groups = add_companions(ts, sv_truth, sv_edits, backbone, args)
+        print(f"[svs] v2 companions added: {len(groups)}", file=sys.stderr)
+
     # ---- 4. build haplotypes -------------------------------------------
     # CRITICAL: apply edits in DESCENDING coordinate order so that upstream
     # coordinates are never shifted by an earlier edit. SNPs falling inside
@@ -498,6 +622,15 @@ def main():
         for r in sv_truth:
             fh.write("\t".join(str(r[c]) for c in cols) + "\n")
 
+    if args.nested_frac > 0:
+        with open(f"{args.out_prefix}.truth_groups.tsv", "w") as fh:
+            cols = ["primary_id", "companion_id", "relation", "frac",
+                    "primary_type", "primary_len", "primary_ac",
+                    "companion_type", "companion_len", "companion_ac"]
+            fh.write("\t".join(cols) + "\n")
+            for g in groups:
+                fh.write("\t".join(str(g[c]) for c in cols) + "\n")
+
     stats = {
         "contig": contig,
         "window_len": L,
@@ -515,6 +648,11 @@ def main():
         "true_tajimas_D": float(ts.Tajimas_D()),
         "n_backbone": backbone.count("N"),
     }
+    if args.nested_frac > 0:
+        stats["n_companions"] = len(groups)
+        stats["companion_relations"] = {
+            r: sum(1 for g in groups if g["relation"] == r)
+            for r in ("nested_del", "shorter_dup", "small_inside")}
     with open(f"{args.out_prefix}.truth_stats.json", "w") as fh:
         json.dump(stats, fh, indent=2)
     print(json.dumps(stats, indent=2), file=sys.stderr)

@@ -258,3 +258,15 @@ results/        per variant tables, the evidence base
 ## License
 
 MIT, see LICENSE
+
+## Caution: overlapping or nested SVs
+
+The VCF join (analysis/vcf_partition_merge.py) was validated on SVs that do
+not overlap. In panels where a second SV sits inside a larger one, it fuses
+distinct events: in our nested SV benchmark (54 windows, 735 groups), 304 of
+469 merged clusters joined two different SVs, and exact carrier recovery fell
+from 0.765 to 0.618. Do not use it where SVs overlap or nest.
+
+For graphs, `vg deconstruct -L 0.9` on the raw VCF (without vcfwave),
+followed by analysis/split_by_length.py, recovered 0.993 of true carrier sets
+on the original benchmark and 0.995 with nested SVs, with no fused events.
